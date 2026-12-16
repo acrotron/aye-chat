@@ -58,6 +58,7 @@ from aye.controller.command_handlers import (
     handle_printraw_command,
     handle_paste_image_command,
     handle_clear_attachments_command,
+    handle_with_command,
 )
 from aye.controller.clipboard_attachments import (
     get_pending_clipboard_attachments,
@@ -82,6 +83,13 @@ _CMD_PREFIX = "cmd:"
 
 # Regex to detect URLs in a prompt
 _URL_RE = re.compile(r'https?://[^\s]+', re.IGNORECASE)
+
+
+def _strip_outer_quotes(token: str) -> str:
+    """Remove one matching pair of surrounding quotes from a token."""
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in {'"', "'"}:
+        return token[1:-1]
+    return token
 
 
 # ---------------------------------------------------------------------------
@@ -408,7 +416,7 @@ def _execute_forced_shell_command(command: str, args: List[str], conf: Any) -> N
 def chat_repl(conf: Any) -> None:
     is_first_run = run_first_time_tutorial_if_needed()
 
-    BUILTIN_COMMANDS = ["with", "blog", "new", "history", "diff", "restore", "undo", "keep", "model", "verbose", "debug", "autodiff", "autotest", "tools", "shellcap", "completion", "exit", "quit", ":q", "help", "cd", "db", "llm", "printraw", "raw", "paste-image", "clear-attachments"]
+    BUILTIN_COMMANDS = ["with", "blog", "new", "history", "diff", "restore", "undo", "keep", "model", "verbose", "sslverify", "debug", "autodiff", "autotest", "tools", "shellcap", "completion", "exit", "quit", ":q", "help", "cd", "db", "llm", "printraw", "raw", "paste-image", "clear-attachments"]
 
     completion_style = get_user_config("completion_style", "readline").lower()
 
@@ -440,7 +448,7 @@ def chat_repl(conf: Any) -> None:
         handle_model_command(None, MODELS, conf, ['model'])
 
     console = Console(force_terminal=True)
-    chat_id_file = Path(".aye/chat_id.tmp")
+    chat_id_file = Path(conf.root / ".aye" / "chat_id.tmp")
     chat_id_file.parent.mkdir(parents=True, exist_ok=True)
 
     chat_id = -1
@@ -489,6 +497,7 @@ def chat_repl(conf: Any) -> None:
                 if not prompt.strip():
                     continue
                 tokens = shlex.split(prompt.strip(), posix=False)
+                tokens = [_strip_outer_quotes(t) for t in tokens]
                 if not tokens:
                     continue
             except (EOFError, KeyboardInterrupt):
@@ -567,6 +576,17 @@ def chat_repl(conf: Any) -> None:
                     new_chat_id = handle_blog_command(tokens, conf, console, chat_id, chat_id_file)
                     if new_chat_id is not None:
                         chat_id = new_chat_id
+                elif lowered_first == "with":
+                    telemetry.record_command("with", has_args=len(tokens) > 1, prefix=_AYE_PREFIX)
+                    telemetry.record_llm_prompt("LLM <with>")
+                    with_prompt = prompt.strip()
+                    if with_prompt.startswith("/"):
+                        with_prompt = with_prompt[1:]
+                    new_chat_id = handle_with_command(
+                        with_prompt, conf, console, chat_id, chat_id_file
+                    )
+                    if new_chat_id is not None:
+                        chat_id = new_chat_id
                 elif lowered_first in ("printraw", "raw"):
                     telemetry.record_command("printraw", has_args=False, prefix=_AYE_PREFIX)
                     handle_printraw_command()
@@ -593,9 +613,12 @@ def chat_repl(conf: Any) -> None:
                     args = tokens[1:] if len(tokens) > 1 else []
                     ordinal = args[0] if args else None
                     file_name = args[1] if len(args) > 1 else None
-                    commands.restore_from_snapshot(ordinal, file_name)
-                    cli_ui.print_restore_feedback(ordinal, file_name)
-                    set_user_config("has_used_restore", "on")
+                    restored = commands.restore_from_snapshot(ordinal, file_name)
+                    if restored is False:
+                        rprint("[red]Error:[/] No files were restored.")
+                    else:
+                        cli_ui.print_restore_feedback(ordinal, file_name)
+                        set_user_config("has_used_restore", "on")
                 elif lowered_first == "keep":
                     telemetry.record_command("keep", has_args=len(tokens) > 1, prefix=_AYE_PREFIX)
                     if len(tokens) > 1:
@@ -618,7 +641,16 @@ def chat_repl(conf: Any) -> None:
                     print_help_message()
                 elif lowered_first == "cd":
                     telemetry.record_command("cd", has_args=len(tokens) > 1, prefix=_AYE_PREFIX)
-                    handle_cd_command(tokens, conf)
+                    if handle_cd_command(tokens, conf):
+                        index_manager = getattr(conf, "index_manager", None)
+                        chat_id_file = Path(conf.root / ".aye" / "chat_id.tmp")
+                        chat_id_file.parent.mkdir(parents=True, exist_ok=True)
+                        chat_id = -1
+                        if chat_id_file.exists():
+                            try:
+                                chat_id = int(chat_id_file.read_text(encoding="utf-8").strip())
+                            except (ValueError, TypeError):
+                                chat_id_file.unlink(missing_ok=True)
                 elif lowered_first == "db":
                     telemetry.record_command("db", has_args=len(tokens) > 1, prefix=_AYE_PREFIX)
                     if index_manager and hasattr(index_manager, 'collection') and index_manager.collection:
@@ -637,7 +669,7 @@ def chat_repl(conf: Any) -> None:
                                 documents = peek_data.get('documents', [])
 
                                 for i in range(len(ids)):
-                                    doc_preview = documents[i].replace('\\n', ' ').strip()
+                                    doc_preview = documents[i].replace('\n', ' ').strip()
                                     doc_preview = (doc_preview[:75] + '...') if len(doc_preview) > 75 else doc_preview
                                     rprint(f"  - [yellow]ID:[/] {ids[i]}")
                                     rprint(f"    [yellow]Metadata:[/] {json.dumps(metadatas[i])}")
@@ -764,7 +796,7 @@ def chat_repl(conf: Any) -> None:
                         # Only clear after invoke_llm returns successfully.
                         # If invoke_llm raises, the outer except catches it
                         # and pending clipboard attachments survive for retry.
-                        if clipboard_attachments:
+                        if clipboard_attachments and llm_response:
                             clear_pending_clipboard_attachments(conf)
 
                         if llm_response:

@@ -130,7 +130,7 @@ def _maybe_show_restore_tip(conf: Any, console: Console) -> None:
     - If the user has never used restore before (global config)
     """
     # Check global "has used restore" flag
-    restore_used = get_user_config("restore_used", "off").lower() == "on"
+    restore_used = get_user_config("has_used_restore", "off").lower() == "on"
     if restore_used:
         return
     

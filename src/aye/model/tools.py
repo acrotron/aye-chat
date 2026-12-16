@@ -32,12 +32,15 @@ meaningful sense. Access is governed by a permission mode (see
 """
 
 import fnmatch
+import ipaddress
 import os
 import platform
 import re
 import shutil
+import socket
 import subprocess
 from dataclasses import dataclass
+from functools import lru_cache
 from html import unescape
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -937,6 +940,58 @@ _FETCH_BREAK_RE = re.compile(
 MAX_FETCH_BYTES = 2_000_000
 
 
+def _is_private_address(address: ipaddress._BaseAddress) -> bool:
+    """True for addresses that must not be reachable through fetch_url."""
+    return bool(
+        address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_reserved
+        or address.is_unspecified
+    )
+
+
+@lru_cache(maxsize=256)
+def _host_is_forbidden(host: str) -> bool:
+    """Return True when *host* resolves to a non-public address."""
+    host = host.strip().strip("[]").lower()
+    if not host:
+        return True
+    if host in {"localhost", "localhost.localdomain"} or host.endswith(".localhost"):
+        return True
+
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        # Hostname: resolve it and inspect every address it maps to. If it
+        # cannot be resolved, let the request fail naturally.
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except OSError:
+            return False
+        for info in infos:
+            try:
+                address = ipaddress.ip_address(info[4][0])
+            except ValueError:
+                continue
+            if _is_private_address(address):
+                return True
+        return False
+
+    return _is_private_address(address)
+
+
+def _validate_fetch_url(url: str) -> str:
+    """Validate scheme/host for a fetch and return the hostname."""
+    parts = parse.urlsplit(url)
+    if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
+        raise ToolError(f"only http(s) URLs are supported: {url!r}")
+    if _host_is_forbidden(parts.hostname):
+        raise ToolError(f"refusing to fetch non-public address: {parts.hostname}")
+    return parts.hostname
+
+
 def run_fetch_url(arguments: Dict[str, Any], root: Path) -> str:
     """Fetch one http(s) URL and return its readable text.
 
@@ -967,46 +1022,76 @@ def run_fetch_url(arguments: Dict[str, Any], root: Path) -> str:
         MAX_FETCH_CHARS,
     )
 
-    try:
-        with httpx.stream(
-            "GET",
-            url,
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=_WEB_TIMEOUT,
-            follow_redirects=True,
-        ) as response:
-            if response.status_code != 200:
-                raise ToolError(f"HTTP {response.status_code} for {url}")
+    current_url = url
+    chunks: List[bytes] = []
+    content_type = ""
+    oversized = False
+    completed = False
 
-            content_type = (
-                response.headers.get("content-type", "")
-                .split(";")[0]
-                .strip()
-                .lower()
-            )
-            if content_type.split("/")[0] in {"image", "audio", "video"} or (
-                content_type
-                in {"application/octet-stream", "application/pdf", "application/zip"}
-            ):
-                raise ToolError(
-                    f"no text content at {url} (content-type {content_type!r})"
+    # Follow redirects manually so every hop is checked against the private
+    # address block. httpx's follow_redirects would connect before we could
+    # inspect the destination.
+    for _ in range(6):
+        _validate_fetch_url(current_url)
+        try:
+            with httpx.stream(
+                "GET",
+                current_url,
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=_WEB_TIMEOUT,
+                follow_redirects=False,
+            ) as response:
+                if response.status_code in {301, 302, 303, 307, 308}:
+                    location = response.headers.get("location")
+                    if not location:
+                        raise ToolError(
+                            f"redirect without Location from {current_url}"
+                        )
+                    current_url = parse.urljoin(current_url, location)
+                    continue
+
+                if response.status_code != 200:
+                    raise ToolError(
+                        f"HTTP {response.status_code} for {current_url}"
+                    )
+
+                content_type = (
+                    response.headers.get("content-type", "")
+                    .split(";")[0]
+                    .strip()
+                    .lower()
                 )
+                if content_type.split("/")[0] in {"image", "audio", "video"} or (
+                    content_type
+                    in {
+                        "application/octet-stream",
+                        "application/pdf",
+                        "application/zip",
+                    }
+                ):
+                    raise ToolError(
+                        f"no text content at {current_url} "
+                        f"(content-type {content_type!r})"
+                    )
 
-            chunks: List[bytes] = []
-            downloaded = 0
-            oversized = False
-            for chunk in response.iter_bytes():
-                downloaded += len(chunk)
-                if downloaded > MAX_FETCH_BYTES:
-                    oversized = True
-                    break
-                chunks.append(chunk)
-    except httpx.HTTPError as exc:
-        raise ToolError(f"request failed: {exc}") from exc
+                downloaded = 0
+                for chunk in response.iter_bytes():
+                    downloaded += len(chunk)
+                    if downloaded > MAX_FETCH_BYTES:
+                        oversized = True
+                        break
+                    chunks.append(chunk)
+            completed = True
+            break
+        except httpx.HTTPError as exc:
+            raise ToolError(f"request failed: {exc}") from exc
+
+    if not completed:
+        raise ToolError("too many redirects")
 
     if oversized:
         raise ToolError(
-            f"content at {url} exceeds the {MAX_FETCH_BYTES}-byte download cap"
+            f"content at {current_url} exceeds the {MAX_FETCH_BYTES}-byte download cap"
         )
 
     body = b"".join(chunks).decode("utf-8", errors="replace")

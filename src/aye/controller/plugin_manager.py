@@ -69,8 +69,9 @@ class PluginManager:
     def all(self) -> List[Plugin]:
         return [plug for plugins in self.registry.values() for plug in plugins]
 
-    def handle_command(self, command_name: str, params: Dict[str, Any] = {}) -> Optional[Dict[str, Any]]:
+    def handle_command(self, command_name: str, params: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """Let plugins handle a command, return the first non-None response."""
+        params = params or {}
         for plugin in self.all():
             response = plugin.on_command(command_name, params)
             if response is not None:
