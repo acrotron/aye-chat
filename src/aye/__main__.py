@@ -87,20 +87,26 @@ app.add_typer(snap_app, name="snap")
 @snap_app.command("history")
 def history(file: Path = typer.Argument(None, help="File to list snapshots for")):
     """Show snapshot history for a file or all snapshots."""
+    commands.initialize_snapshot_backend()
     snapshots = commands.get_snapshot_history(file)
     cli_ui.print_snapshot_history(snapshots)
 
 @snap_app.command("show")
 def show_snap(file: Path = typer.Argument(..., help="File whose snapshot to show"), ordinal: str = typer.Argument(..., help="Snapshot ID (e.g., 001)")):
     """Print the contents of a specific snapshot."""
+    commands.initialize_snapshot_backend()
     content = commands.get_snapshot_content(file, ordinal)
     cli_ui.print_snapshot_content(content)
 
 @snap_app.command("restore")
 def restore(ordinal: str = typer.Argument(None, help="Snapshot ID to restore (default: latest)"), file_name: str = typer.Argument(None, help="Specific file to restore")):
     """Restore files from a snapshot."""
+    commands.initialize_snapshot_backend()
     try:
-        commands.restore_from_snapshot(ordinal, file_name)
+        restored = commands.restore_from_snapshot(ordinal, file_name)
+        if restored is False:
+            cli_ui.print_generic_message("No files were restored.", is_error=True)
+            return
         cli_ui.print_restore_feedback(ordinal, file_name)
 
         # Persist a global flag so we stop showing the restore breadcrumb tip.
@@ -112,6 +118,7 @@ def restore(ordinal: str = typer.Argument(None, help="Snapshot ID to restore (de
 @snap_app.command("keep")
 def keep(num: int = typer.Option(10, "--num", "-n", help="Number of recent snapshots to keep")):
     """Delete all but the most recent N snapshots."""
+    commands.initialize_snapshot_backend()
     try:
         deleted_count = commands.prune_snapshots(num)
         cli_ui.print_prune_feedback(deleted_count, num)
@@ -121,6 +128,7 @@ def keep(num: int = typer.Option(10, "--num", "-n", help="Number of recent snaps
 @snap_app.command()
 def cleanup(days: int = typer.Option(30, "--days", "-d", help="Delete snapshots older than N days")):
     """Delete snapshots older than N days."""
+    commands.initialize_snapshot_backend()
     try:
         deleted_count = commands.cleanup_old_snapshots(days)
         cli_ui.print_cleanup_feedback(deleted_count, days)

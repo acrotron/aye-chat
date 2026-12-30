@@ -111,7 +111,7 @@ def list_snapshots(file: Optional[Path] = None) -> Union[List[str], List[Tuple[s
     return get_backend().list_snapshots(file)
 
 
-def restore_snapshot(ordinal: Optional[str] = None, file_name: Optional[str] = None) -> None:
+def restore_snapshot(ordinal: Optional[str] = None, file_name: Optional[str] = None) -> bool:
     """Restore files from a batch snapshot."""
     return get_backend().restore_snapshot(ordinal, file_name)
 
@@ -135,35 +135,41 @@ def apply_updates(
     Returns:
         The batch timestamp (useful for UI feedback).
     """
-    # Build list of file paths, resolving against root if provided
-    file_paths: List[Path] = []
+    # Validate and resolve every path up front so a malformed (or malicious)
+    # relative path cannot escape the project root and overwrite a file outside
+    # it (e.g. "../../.bashrc" from prompt injection).
+    root_resolved = root.resolve() if root is not None else None
+    resolved_entries: List[tuple[Path, Dict[str, str]]] = []
+
     for item in updated_files:
         if "file_name" not in item or "file_content" not in item:
             continue
-        
+
         file_name = item["file_name"]
-        if root is not None and not Path(file_name).is_absolute():
-            file_paths.append(root / file_name)
-        else:
-            file_paths.append(Path(file_name))
-    
-    # Create snapshot of current state
-    batch_ts = create_snapshot(file_paths, prompt)
-    
-    # Write new contents
-    for item in updated_files:
-        if "file_name" not in item or "file_content" not in item:
-            continue
-        
-        file_name = item["file_name"]
-        if root is not None and not Path(file_name).is_absolute():
-            fp = root / file_name
+        if root_resolved is not None and not Path(file_name).is_absolute():
+            fp = root_resolved / file_name
+            try:
+                fp.resolve().relative_to(root_resolved)
+            except ValueError:
+                print(
+                    f"Warning: refusing to write outside the project root: {file_name}"
+                )
+                continue
         else:
             fp = Path(file_name)
-        
+
+        resolved_entries.append((fp, item))
+
+    file_paths: List[Path] = [fp for fp, _item in resolved_entries]
+
+    # Create snapshot of current state
+    batch_ts = create_snapshot(file_paths, prompt)
+
+    # Write new contents
+    for fp, item in resolved_entries:
         fp.parent.mkdir(parents=True, exist_ok=True)
         fp.write_text(item["file_content"], encoding="utf-8")
-    
+
     return batch_ts
 
 
@@ -254,7 +260,10 @@ def _get_diff_base_file_backend(
         if not original_path or not snapshot_path:
             continue
 
-        if Path(original_path).resolve() == file_resolved:
+        if Path(original_path).resolve() == file_resolved or (
+            entry.get("relative")
+            and (backend.root / entry["relative"]).resolve() == file_resolved
+        ):
             # Return the snapshot path as a string, not a git ref
             return (snapshot_path, False)
 

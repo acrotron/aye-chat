@@ -40,6 +40,19 @@ def get_auth_status_token() -> Optional[str]:
 
 # --- Snapshot Commands ---
 
+def initialize_snapshot_backend(root: Optional[Path] = None) -> Path:
+    """Point the snapshot backend at the project root.
+
+    The CLI ``aye snap ...`` commands do not run ``initialize_project_context``,
+    so without this they would read/write snapshots relative to the current
+    working directory instead of the project the user is actually in.
+    """
+    project_root = (root or find_project_root(Path.cwd())).resolve()
+    snapshot.reset_backend()
+    snapshot.get_backend(root=project_root)
+    return project_root
+
+
 def get_snapshot_history(file: Optional[Path] = None) -> List[str]:
     """Get a list of formatted snapshot history strings."""
     return snapshot.list_snapshots(file)
@@ -81,9 +94,12 @@ def get_snapshot_content(file: Path, ts: str) -> Optional[str]:
     return None
 
 
-def restore_from_snapshot(ts: Optional[str], file_name: Optional[str] = None) -> None:
-    """Restore files from a snapshot."""
-    snapshot.restore_snapshot(ts, file_name)
+def restore_from_snapshot(ts: Optional[str], file_name: Optional[str] = None) -> bool:
+    """Restore files from a snapshot.
+
+    Returns True when at least one file was restored.
+    """
+    return snapshot.restore_snapshot(ts, file_name)
 
 
 def prune_snapshots(keep: int) -> int:
@@ -109,15 +125,17 @@ def get_diff_paths(file_name: str, snap_id1: Optional[str] = None, snap_id2: Opt
               - "<refname>:<repo_rel_path>" for current-vs-snapshot
               - "<ref1>:<repo_rel_path>|<ref2>:<repo_rel_path>" for snapshot-vs-snapshot
     """
+    backend = snapshot.get_backend()
+
     file_path = Path(file_name)
+    if not file_path.is_absolute() and isinstance(backend, snapshot.FileBasedBackend):
+        file_path = backend.root / file_path
     if not file_path.exists():
         raise FileNotFoundError(f"File '{file_name}' does not exist.")
 
     snapshots = snapshot.list_snapshots(file_path)
     if not snapshots:
         raise ValueError(f"No snapshots found for file '{file_name}'.")
-
-    backend = snapshot.get_backend()
 
     # Git ref backend
     if isinstance(backend, GitRefBackend):

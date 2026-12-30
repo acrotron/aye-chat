@@ -29,15 +29,66 @@ AUTO_TEST_MAX_ROUNDS = 10
 TOOLS_KEY = "tools"
 
 
+def _refresh_project_backends(conf: Any) -> None:
+    """Rebuild project-scoped backends after the working directory changes."""
+    from aye.model import snapshot
+
+    snapshot.reset_backend()
+    snapshot.get_backend(root=conf.root)
+
+    old_index = getattr(conf, "index_manager", None)
+    if old_index is not None:
+        try:
+            old_index.shutdown()
+        except Exception:
+            pass
+        conf.index_manager = None
+
+    # Only rebuild the vector index for a real config object. Tests frequently
+    # pass a Mock as ``conf``; creating an IndexManager from mocked attributes
+    # would be both slow and meaningless.
+    file_mask = getattr(conf, "file_mask", None)
+    verbose = getattr(conf, "verbose", None)
+    if not isinstance(file_mask, str) or not isinstance(verbose, bool):
+        conf.use_rag = False
+        return
+
+    try:
+        from aye.controller import commands
+
+        is_small, _ = commands._is_small_project(conf.root, file_mask, verbose)
+    except Exception:
+        conf.use_rag = False
+        return
+
+    conf.use_rag = not is_small
+    if not is_small:
+        try:
+            from aye.model.index_manager.index_manager import IndexManager
+
+            conf.index_manager = IndexManager(
+                conf.root, file_mask, verbose=verbose
+            )
+        except Exception as exc:
+            print_error(exc)
+
+
 def handle_cd_command(tokens: list[str], conf: Any) -> bool:
     """Handle 'cd' command: change directory and update conf.root."""
     if len(tokens) < 2:
         target_dir = str(Path.home())
     else:
-        target_dir = ' '.join(tokens[1:])
+        target_dir = ' '.join(tokens[1:]).strip()
+        if (
+            len(target_dir) >= 2
+            and target_dir[0] == target_dir[-1]
+            and target_dir[0] in {'"', "'"}
+        ):
+            target_dir = target_dir[1:-1]
     try:
         os.chdir(target_dir)
         conf.root = Path.cwd()
+        _refresh_project_backends(conf)
         rprint(str(conf.root))
         return True
     except Exception as e:
@@ -632,8 +683,17 @@ def handle_with_command(
             rprint("[red]Error: Prompt cannot be empty after the colon.[/red]")
             return None
 
-        # Parse file patterns (can include wildcards)
-        file_patterns = [f.strip() for f in file_list_str.replace(",", " ").split() if f.strip()]
+        # Parse file patterns (can include wildcards and quoted paths with spaces).
+        normalized_patterns = file_list_str.replace(",", " ")
+        try:
+            raw_patterns = shlex.split(normalized_patterns, posix=False)
+        except ValueError:
+            raw_patterns = normalized_patterns.split()
+        file_patterns = [
+            p.strip().strip('"').strip("'")
+            for p in raw_patterns
+            if p.strip()
+        ]
 
         # Reject image extensions in patterns BEFORE any file reads or LLM call.
         # We check the raw patterns (covers direct refs and image-targeted globs

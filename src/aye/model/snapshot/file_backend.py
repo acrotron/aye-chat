@@ -18,12 +18,45 @@ class FileBasedBackend(SnapshotBackend):
 
     def __init__(self, root: Optional[Path] = None):
         if root is not None:
-            snap_root = (root / ".aye" / "snapshots").resolve()
+            self.root = root.resolve()
+            snap_root = (self.root / ".aye" / "snapshots").resolve()
             self.snap_root = snap_root
             self.latest_dir = snap_root / "latest"
         else:
+            # No explicit project root: relative paths are resolved against the
+            # directory the backend was created in, not wherever the process
+            # happens to be later (the REPL supports ``cd``).
+            self.root = Path.cwd().resolve()
             self.snap_root = SNAP_ROOT
             self.latest_dir = LATEST_SNAP_DIR
+
+    @staticmethod
+    def _batch_sort_key(path: Path) -> tuple[int, str]:
+        """Sort key for snapshot directories: ordinal first, timestamp second.
+
+        Timestamps have one-second resolution, so several snapshots can share
+        the same timestamp. The ordinal is what actually orders them.
+        """
+        ordinal_part, _, timestamp = path.name.partition("_")
+        try:
+            ordinal = int(ordinal_part)
+        except ValueError:
+            ordinal = -1
+        return (ordinal, timestamp)
+
+    def _resolve_user_path(self, file: Union[str, Path]) -> Path:
+        """Resolve a user-supplied path against the project root."""
+        p = Path(file)
+        if not p.is_absolute():
+            p = self.root / p
+        return p.resolve()
+
+    def _entry_original_path(self, entry: Dict[str, Any]) -> Path:
+        """Return the current-location path for a metadata entry."""
+        relative = entry.get("relative")
+        if relative:
+            return (self.root / relative).resolve()
+        return Path(entry["original"]).resolve()
 
     def _get_next_ordinal(self) -> int:
         """Get the next ordinal number by checking existing snapshot directories."""
@@ -67,7 +100,7 @@ class FileBasedBackend(SnapshotBackend):
             return []
 
         batch_dirs = [p for p in self.snap_root.iterdir() if p.is_dir() and p.name != "latest"]
-        batch_dirs.sort(key=lambda p: p.name.split("_", 1)[1] if "_" in p.name else p.name, reverse=True)
+        batch_dirs.sort(key=self._batch_sort_key, reverse=True)
 
         result = []
         for batch_dir in batch_dirs:
@@ -83,11 +116,10 @@ class FileBasedBackend(SnapshotBackend):
                 prompt_str = self._truncate_prompt(meta.get("prompt"))
 
                 files = []
-                cwd = Path.cwd()
                 for entry in meta["files"]:
                     original_path_str = entry["original"]
                     try:
-                        files.append(str(Path(original_path_str).relative_to(cwd)))
+                        files.append(str(Path(original_path_str).relative_to(self.root)))
                     except ValueError:
                         files.append(original_path_str)
 
@@ -103,23 +135,57 @@ class FileBasedBackend(SnapshotBackend):
             raise ValueError("No files supplied for snapshot")
 
         changed_files: List[Path] = []
+        seen_paths = set()
         for src_path in file_paths:
             src_path = src_path.resolve()
+            if src_path in seen_paths:
+                continue
+            seen_paths.add(src_path)
             changed_files.append(src_path)
 
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
         batch_dir = self._ensure_batch_dir(ts)
 
-        meta_entries: List[Dict[str, Any]] = []
+        # Build one collision-free destination per source file. Keeping the
+        # relative directory structure prevents same-named files in different
+        # directories from overwriting each other.
+        copies: List[Tuple[Path, Path, bool]] = []
+        used_dests = set()
         for src_path in changed_files:
-            dest_path = batch_dir / src_path.name
+            try:
+                rel_path = src_path.relative_to(self.root)
+                in_root = True
+            except ValueError:
+                rel_path = Path(src_path.name)
+                in_root = False
+
+            dest_rel = rel_path
+            counter = 1
+            while dest_rel in used_dests:
+                dest_rel = rel_path.with_name(
+                    f"{rel_path.stem}_{counter}{rel_path.suffix}"
+                )
+                counter += 1
+            used_dests.add(dest_rel)
+            copies.append((src_path, dest_rel, in_root))
+
+        meta_entries: List[Dict[str, Any]] = []
+        for src_path, dest_rel, in_root in copies:
+            dest_path = batch_dir / dest_rel
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
             if src_path.is_file():
                 shutil.copy2(src_path, dest_path)
             else:
                 dest_path.write_text("", encoding="utf-8")
-            meta_entries.append({"original": str(src_path), "snapshot": str(dest_path)})
+            entry: Dict[str, Any] = {
+                "original": str(src_path),
+                "snapshot": str(dest_path),
+            }
+            if in_root:
+                entry["relative"] = dest_rel.as_posix()
+            meta_entries.append(entry)
 
-        meta = {"timestamp": ts, "files": meta_entries}
+        meta = {"timestamp": ts, "root": str(self.root), "files": meta_entries}
         if prompt:
             meta["prompt"] = prompt
         (batch_dir / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -127,8 +193,9 @@ class FileBasedBackend(SnapshotBackend):
         if self.latest_dir.exists():
             shutil.rmtree(self.latest_dir)
         self.latest_dir.mkdir(parents=True, exist_ok=True)
-        for src_path in changed_files:
-            dest_path = self.latest_dir / src_path.name
+        for src_path, dest_rel, _in_root in copies:
+            dest_path = self.latest_dir / dest_rel
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
             if src_path.is_file():
                 shutil.copy2(src_path, dest_path)
             else:
@@ -151,80 +218,97 @@ class FileBasedBackend(SnapshotBackend):
                 if meta_path.exists():
                     meta = json.loads(meta_path.read_text(encoding="utf-8"))
                     for entry in meta["files"]:
-                        if Path(entry["original"]).resolve() == file.resolve():
+                        if self._entry_original_path(entry) == self._resolve_user_path(file):
                             snapshots.append((batch_dir.name, entry["snapshot"]))
-        snapshots.sort(key=lambda x: x[0], reverse=True)
+        snapshots.sort(key=lambda x: self._batch_sort_key(Path(x[0])), reverse=True)
         return snapshots
 
-    def restore_snapshot(self, ordinal: Optional[str] = None, file_name: Optional[str] = None) -> None:
-        """Restore files from a batch snapshot."""
+    def restore_snapshot(self, ordinal: Optional[str] = None, file_name: Optional[str] = None) -> bool:
+        """Restore files from a batch snapshot.
+
+        Returns True if at least one file was restored, False otherwise.
+        """
         if ordinal is None and file_name is not None:
             snapshots = self.list_snapshots(Path(file_name))
             if not snapshots:
                 raise ValueError(f"No snapshots found for file '{file_name}'")
             _, snapshot_path_str = snapshots[0]
             snapshot_path = Path(snapshot_path_str)
-            original_path = Path(file_name).resolve()
+            original_path = self._resolve_user_path(file_name)
             original_path.parent.mkdir(parents=True, exist_ok=True)
             if not snapshot_path.exists():
                 raise FileNotFoundError(f"Snapshot file missing: {snapshot_path}")
             shutil.copy2(snapshot_path, original_path)
-            return
+            return True
 
         if ordinal is None:
-            timestamps = self.list_snapshots()
-            if not timestamps:
+            all_snapshots = self.list_all_snapshots()
+            if not all_snapshots:
                 raise ValueError("No snapshots found")
-            ordinal = timestamps[0].split()[0].split("(")[0] if timestamps else None
-            if not ordinal:
-                raise ValueError("No snapshots found")
-
-        batch_dir = None
-        if ordinal.isdigit() and len(ordinal) == 3:
-            for dir_path in self.snap_root.iterdir():
-                if dir_path.is_dir() and dir_path.name.startswith(f"{ordinal}_"):
-                    batch_dir = dir_path
-                    break
-        if batch_dir is None:
-            raise ValueError(f"Snapshot with Id {ordinal} not found")
+            batch_dir = all_snapshots[-1]
+            resolved_ordinal = batch_dir.name.split("_", 1)[0]
+        else:
+            normalized = ordinal.zfill(3) if ordinal.isdigit() else ordinal
+            batch_dir = None
+            if "_" in normalized:
+                candidate = self.snap_root / normalized
+                if candidate.is_dir():
+                    batch_dir = candidate
+            else:
+                for dir_path in self.snap_root.iterdir():
+                    if (
+                        dir_path.is_dir()
+                        and dir_path.name.split("_", 1)[0] == normalized
+                    ):
+                        batch_dir = dir_path
+                        break
+            if batch_dir is None:
+                raise ValueError(f"Snapshot with Id {ordinal} not found")
+            resolved_ordinal = normalized
 
         meta_file = batch_dir / "metadata.json"
         if not meta_file.is_file():
-            raise ValueError(f"Metadata missing for snapshot {ordinal}")
+            raise ValueError(f"Metadata missing for snapshot {resolved_ordinal}")
 
         try:
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
         except json.JSONDecodeError as e:
-            raise ValueError(f"Invalid metadata for snapshot {ordinal}: {e}")
+            raise ValueError(f"Invalid metadata for snapshot {resolved_ordinal}: {e}")
 
         if file_name is not None:
-            target_path = Path(file_name).resolve()
+            target_path = self._resolve_user_path(file_name)
             filtered_entries = [
                 entry for entry in meta["files"]
-                if Path(entry["original"]).resolve() == target_path
+                if self._entry_original_path(entry) == target_path
             ]
             if not filtered_entries:
                 raise ValueError(f"File '{file_name}' not found in snapshot {ordinal}")
             meta["files"] = filtered_entries
 
+        restored_any = False
         for entry in meta["files"]:
-            original = Path(entry["original"])
+            if entry.get("relative"):
+                original = self._entry_original_path(entry)
+            else:
+                original = Path(entry["original"])
             snapshot_path = Path(entry["snapshot"])
             try:
                 original.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(snapshot_path, original)
+                restored_any = True
             except FileNotFoundError:
                 print(f"Warning: snapshot file missing – {snapshot_path}")
             except Exception as e:
                 print(f"Warning: failed to restore {original}: {e}")
                 continue
+        return restored_any
 
     def list_all_snapshots(self) -> List[Path]:
         """List all snapshot directories in chronological order (oldest first)."""
         if not self.snap_root.is_dir():
             return []
         snapshots = [p for p in self.snap_root.iterdir() if p.is_dir() and "_" in p.name and p.name != "latest"]
-        snapshots.sort(key=lambda p: p.name.split("_", 1)[1])
+        snapshots.sort(key=self._batch_sort_key)
         return snapshots
 
     def delete_snapshot(self, snapshot_dir: Path) -> None:

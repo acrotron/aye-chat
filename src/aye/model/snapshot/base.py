@@ -33,12 +33,15 @@ class SnapshotBackend(ABC):
         """
 
     @abstractmethod
-    def restore_snapshot(self, ordinal: Optional[str] = None, file_name: Optional[str] = None) -> None:
+    def restore_snapshot(self, ordinal: Optional[str] = None, file_name: Optional[str] = None) -> bool:
         """Restore files from a snapshot.
 
         Args:
             ordinal: Optional snapshot ordinal (e.g., "001")
             file_name: Optional specific file to restore
+
+        Returns:
+            True if at least one file was restored.
         """
 
     @abstractmethod

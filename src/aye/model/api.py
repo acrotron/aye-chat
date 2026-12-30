@@ -340,7 +340,7 @@ def _call_stream_update(on_stream_update: Optional[Callable[..., None]], content
 def cli_invoke(
     chat_id=-1,
     message="",
-    source_files={},
+    source_files: Optional[Dict[str, Any]] = None,
     model: Optional[str] = None,
     system_prompt: Optional[str] = None,
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
@@ -383,7 +383,7 @@ def cli_invoke(
     payload: Dict[str, Any] = {
         "chat_id": chat_id,
         "message": message,
-        "source_files": source_files,
+        "source_files": source_files or {},
         "dry_run": dry_run,
         # Flag for streaming support
         "streaming": True

@@ -433,11 +433,12 @@ def run_tool_loop(
     # Deduplicate files by name, keeping the last occurrence.
     merged: List[Dict[str, Any]] = []
     seen_names = set()
-    for entry in files:
+    for entry in reversed(files):
         name = entry.get("file_name")
         if name in seen_names:
             continue
         seen_names.add(name)
         merged.append(entry)
+    merged.reverse()
 
     return summary, merged, chat_id

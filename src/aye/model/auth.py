@@ -55,37 +55,117 @@ def get_user_config(key: str, default: Any = None) -> Any:
     return config.get(key, default)
 
 
+def _read_config_text() -> str:
+    """Read the raw config file, returning an empty string when it is missing."""
+    try:
+        if TOKEN_FILE.is_file():
+            return TOKEN_FILE.read_text(encoding="utf-8")
+    except Exception:
+        pass
+    return ""
+
+
+def _write_config_text(content: str) -> None:
+    """Write the config file atomically and keep it private."""
+    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = TOKEN_FILE.with_name(f"{TOKEN_FILE.name}.tmp")
+    tmp_path.write_text(content, encoding="utf-8")
+    os.replace(tmp_path, TOKEN_FILE)
+    TOKEN_FILE.chmod(0o600)
+
+
+def _update_config_text(updates: dict[str, Optional[str]]) -> str:
+    """Return config text with keys updated in the ``[default]`` section.
+
+    A value of ``None`` removes the key. Comments, section ordering and every
+    other section are preserved, unlike the old implementation which rewrote
+    the whole file as a flat ``[default]`` block.
+    """
+    lines = _read_config_text().splitlines()
+    output: list[str] = []
+    in_default = False
+    found_default = False
+    handled: set[str] = set()
+
+    def append_pending() -> None:
+        for key, value in updates.items():
+            if key in handled or value is None:
+                continue
+            output.append(f"{key}={value}")
+            handled.add(key)
+
+    for line in lines:
+        stripped = line.strip()
+
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_default:
+                append_pending()
+            in_default = stripped[1:-1].strip() == "default"
+            found_default = found_default or in_default
+            output.append(line)
+            continue
+
+        if (
+            in_default
+            and "=" in stripped
+            and not stripped.startswith(("#", ";"))
+        ):
+            key = stripped.split("=", 1)[0].strip()
+            if key in updates:
+                if key in handled:
+                    continue
+                handled.add(key)
+                value = updates[key]
+                if value is not None:
+                    output.append(f"{key}={value}")
+                continue
+
+        output.append(line)
+
+    if in_default:
+        append_pending()
+    if not found_default:
+        if output and output[-1].strip():
+            output.append("")
+        output.append("[default]")
+        append_pending()
+
+    text = "\n".join(output)
+    return text + "\n" if text else text
+
+
+def _config_has_content(text: str) -> bool:
+    """True when the config has any line other than blank lines/section headers."""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
+            continue
+        return True
+    return False
+
+
 def set_user_config(key: str, value: Any) -> None:
     """Set a user config value in the [default] section."""
-    config = _parse_user_config()
-    config[key] = str(value)
-    new_content = "[default]\n"
-    for k, v in config.items():
-        new_content += f"{k}={v}\n"
-    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
-    TOKEN_FILE.write_text(new_content, encoding="utf-8")
-    TOKEN_FILE.chmod(0o600)
+    new_content = _update_config_text({key: str(value)})
+    _write_config_text(new_content)
 
 
 def delete_user_config(key: str) -> None:
     """Delete a user config key from the [default] section.
 
     If the key doesn't exist, this is a no-op.
-    Preserves other settings and maintains file permissions.
+    Preserves other settings/comment and maintains file permissions.
     """
     config = _parse_user_config()
     if key not in config:
         return
-    config.pop(key, None)
-    if not config:
-        # If no config left, remove the file entirely
+    new_content = _update_config_text({key: None})
+    if not _config_has_content(new_content):
         TOKEN_FILE.unlink(missing_ok=True)
     else:
-        new_content = "[default]\n"
-        for k, v in config.items():
-            new_content += f"{k}={v}\n"
-        TOKEN_FILE.write_text(new_content, encoding="utf-8")
-        TOKEN_FILE.chmod(0o600)
+        _write_config_text(new_content)
 
 
 def store_token(token: str) -> None:
@@ -282,16 +362,7 @@ def get_token() -> Optional[str]:
 
 def delete_token() -> None:
     """Delete the token from file (but not environment), preserving other settings."""
-    config = _parse_user_config()
-    config.pop("token", None)
-    if not config:
-        TOKEN_FILE.unlink(missing_ok=True)
-    else:
-        new_content = "[default]\n"
-        for k, v in config.items():
-            new_content += f"{k}={v}\n"
-        TOKEN_FILE.write_text(new_content, encoding="utf-8")
-        TOKEN_FILE.chmod(0o600)
+    delete_user_config("token")
 
 
 def _supports_kwarg(callable_obj: Any, name: str) -> bool:
